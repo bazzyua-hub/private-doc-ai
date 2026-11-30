@@ -205,6 +205,9 @@ def clean_blocks(blocks: list[Block], *, drop_references: bool = True) -> CleanR
         warnings.append("日程表と思われる部分は要約の対象から除外しました。")
         norm = kept_nonsched
 
+    # 2d. 資料の取り扱い・免責の注意書きのページと、正誤問題のページは、内容ではないので除く
+    norm = _drop_notice_and_quiz_pages(norm, warnings)
+
     # 3. 見出し判定
     body = _body_font_size(norm)
     norm = [replace(b, is_heading=_is_heading(b, body)) for b in norm]
@@ -229,6 +232,38 @@ def clean_blocks(blocks: list[Block], *, drop_references: bool = True) -> CleanR
         norm = kept
 
     return CleanResult(blocks=norm, doc_kind=kind, warnings=warnings, body_font_size=body)
+
+
+# 「本教材の取り扱いについて」のような注意書きのページ（見出し＋免責・転載禁止の文）。クラウドの内容ではない
+_NOTICE_HEAD = re.compile(r"(?:取り扱い|取扱い|取扱|注意事項|免責|利用条件|ご利用にあたって)")
+_NOTICE_MARK = re.compile(r"転載禁止|転送禁止|複製禁止|共有禁止|責任を負いません|責めを負いません")
+# 正誤問題の選択肢（「A 正しい」「B 正しくない」）。問いの文は、答えではないので、事実として拾わない
+_QUIZ_OPTION = re.compile(r"[A-DＡ-Ｄ][\s.．:：)）]*(?:正しい|正しくない|誤り|誤っている|○|〇|×)")
+
+
+def _drop_notice_and_quiz_pages(blocks: list[Block], warnings: list[str]) -> list[Block]:
+    """取り扱い・免責の注意書きのページと、正誤問題のページを除く（理由は警告に出す）。
+
+    正誤問題は、「大手事業者を使えば利用者側の対策は不要である。」のように、**誤った文を問いとして出す**。
+    その文だけを拾うと、資料が主張していない内容を要点にしてしまう（実PDFで確認）。
+    """
+    notice: set[int] = set()
+    quiz: set[int] = set()
+    by_page: dict[int, list[Block]] = {}
+    for b in blocks:
+        by_page.setdefault(b.page, []).append(b)
+    for page, bs in by_page.items():
+        if any(_NOTICE_HEAD.search(b.text) and len(b.text) <= 40 for b in bs[:4]) and any(_NOTICE_MARK.search(b.text) for b in bs):
+            notice.add(page)
+        if any(_QUIZ_OPTION.fullmatch(re.sub(r"\s+", " ", b.text).strip()) for b in bs):
+            quiz.add(page)
+    if notice:
+        warnings.append("資料の取り扱い・免責の注意書き（" + "、".join(f"p.{x}" for x in sorted(notice)) + "）は、要約の対象から除外しました。")
+    if quiz:
+        warnings.append("正誤問題のページ（" + "、".join(f"p.{x}" for x in sorted(quiz))
+                        + "）は、問いの文を資料の主張として扱わないよう、要約の対象から除外しました。")
+    drop = notice | quiz
+    return [b for b in blocks if b.page not in drop] if drop else blocks
 
 
 _DATE_LINE = re.compile(r"^\s*(?:\d{1,2}\s*/\s*\d{1,2}|\d{4}\s*[/年.-]\s*\d{1,2}\s*[/月.-]\s*\d{0,2}日?|\d{1,2}月\d{1,2}日)\s*$")

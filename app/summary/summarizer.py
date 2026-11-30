@@ -25,6 +25,7 @@ from typing import Callable, Protocol
 from app.core.cancel import CancelToken
 from app.core.config import Config
 from app.core.errors import ContextOverflowError, SummaryError
+from app.core.lang import detect_language, is_latin, split_sentences_en
 from app.core.metrics import CallMetrics, RunMetrics
 from app.llm import prompts
 from app.llm.engine import ChatResult
@@ -41,6 +42,7 @@ from app.pdf.text_processor import (
 )
 from .attribution import Attributor
 from .fidelity import FidelityChecker
+from .keysentences import extract_key_sentences
 from .citations import (
     _NO_REF_OK, check_numbers, clean_model_output, find_simplified, is_vacuous, lines_to_items, parse_refs,
     resolve_sections, split_sections,
@@ -53,6 +55,15 @@ MIN_OVERVIEW_COVER = 0.25    # 概要の1文が、要点の一覧で説明でき
 MIN_OVERVIEW_TERMS = 0.6     # 概要の1文の専門用語・固有名詞のうち、要点の一覧に見つかる割合の下限（作り話は0.5以下）
 OVERVIEW_MIN_CHARS = 150      # 検証で文が落ちて、概要がこれより短くなったときは、確認済みの主要ポイントで補う（上限は OVERVIEW_MAX_CHARS）
 OVERVIEW_MAX_CHARS = 380     # 概要の長さの上限の目安（超えたら、後ろの文から外す。200字未満でも足さない）
+OVERVIEW_EN = (420, 560, 1000)   # 英語の概要（文字数）: 下限・補う目安・上限。英語は日本語の約3倍の文字数で同じ量になる
+
+
+def _ov_limits(lang: str) -> tuple[int, int, int]:
+    return OVERVIEW_EN if lang == "en" else (OVERVIEW_MIN_CHARS, 200, OVERVIEW_MAX_CHARS)
+
+
+def _join_sents(parts: list[str], lang: str) -> str:
+    return (" " if lang == "en" else "").join(parts)
 
 Progress = Callable[[str, int, int], None]
 
@@ -92,6 +103,7 @@ class Summarizer:
         self._drop_reasons: dict[str, int] = {}
         self._fidelity: FidelityChecker | None = None
         self._replaced = 0                 # 意味がずれる恐れがあったため、原文の文に置き換えた記述の数
+        self._lang = "ja"                  # 資料の言語。英語の資料は、英語のまま要約・抜き出しする
 
     # ------------------------------------------------------------ 入口
 
@@ -120,9 +132,16 @@ class Summarizer:
         self._dropped = 0
         self._drop_reasons = {}
         self._replaced = 0
-        self._tasks = extract_task_cards(blocks) if (self.cfg.task_cards and kind != "paper") else TaskExtraction()
+        self._lang = detect_language(b.text for b in blocks)
+        if self._lang == "en":
+            self._tasks = TaskExtraction()                       # 作業指示の抜き出しは、日本語の言い回しに頼っているため、英語は対象外
+            self.warnings.append(
+                "英語の資料です。要約も原文の抜き出しも、英語のまま出します。英語の資料では、原文との照合の一部（言い換えの検査）が"
+                "日本語ほど細かくなく、「やること・手順」の抜き出しにも対応していません。重要な箇所は原文で確認してください。")
+        else:
+            self._tasks = extract_task_cards(blocks) if (self.cfg.task_cards and kind != "paper") else TaskExtraction()
         self._card_ids = self._tasks.block_ids()
-        self._instr = extract_instructions(blocks, exclude_ids=self._card_ids)
+        self._instr = extract_instructions(blocks, exclude_ids=self._card_ids) if self._lang != "en" else []
         if self._tasks.missing:
             self.warnings.append(
                 "資料の一覧にある " + "・".join(self._tasks.missing) + " は、指示文が見つかりませんでした"
@@ -150,8 +169,14 @@ class Summarizer:
             self.warnings.append(
                 f"{self._replaced}件の記述は、原文と意味がずれる恐れ（数値が指す対象・条件・限定・否定、定義の言い換えなど）があったため、"
                 "原文の文にそのまま置き換えました。")
+        key_groups = []
+        if self.cfg.key_sentences:
+            kr = extract_key_sentences(blocks, exclude_ids=self._card_ids | {i for c in self._instr for i in c.block_ids},
+                                       scale=self.cfg.key_scale)
+            key_groups = kr.groups
+            self.warnings.extend(kr.notes)
         cited = ({i for s in sections for c in s.claims for i in c.block_ids} | self._card_ids
-                 | {i for c in self._instr for i in c.block_ids})
+                 | {i for c in self._instr for i in c.block_ids} | {i for g in key_groups for i in g.block_ids()})
         return SummaryResult(
             mode=mode,
             doc_kind=kind,
@@ -166,6 +191,8 @@ class Summarizer:
             instructions=self._instr,
             unverified_dropped=self._dropped,
             fidelity_replaced=self._replaced,
+            key_groups=key_groups,
+            lang=self._lang,
         )
 
     # ------------------------------------------------------------ 高速モード
@@ -177,7 +204,8 @@ class Summarizer:
             if not selected:
                 raise SummaryError("要約対象のブロックを選べませんでした。")
             items = [Item(f"B{b.id}", b.text, {b.id}) for b in selected]
-            user = prompts.final_prompt(items, kind=kind, preface=prompts.PREFACE_FAST, example="B3", lean=True)
+            user = prompts.final_prompt(items, kind=kind, example="B3", lean=True, lang=self._lang,
+                                        preface=prompts.PREFACE_FAST_EN if self._lang == "en" else prompts.PREFACE_FAST)
             self.progress("fast", 0, 1)
             try:
                 res = self._call("fast", user, self.cfg.fast_max_output)
@@ -221,7 +249,8 @@ class Summarizer:
         total = sum(estimate_tokens(b.text) + 6 for b in blocks)
         if total <= self.cfg.single_pass_tokens:
             items = [Item(f"B{b.id}", b.text, {b.id}) for b in blocks]
-            user = prompts.final_prompt(items, kind=kind, preface=prompts.PREFACE_FULL, example="B3")
+            user = prompts.final_prompt(items, kind=kind, example="B3", lang=self._lang,
+                                        preface=prompts.PREFACE_FULL_EN if self._lang == "en" else prompts.PREFACE_FULL)
             self.progress("final", 0, 1)
             res = self._call("single", user, self.cfg.reduce_max_output)
             self.progress("final", 1, 1)
@@ -234,7 +263,8 @@ class Summarizer:
         if self.cfg.extractive_reduce and kind != "paper":
             return self._extractive_final(summaries, blocks)
         items = self._reduce_stage(summaries)
-        user = prompts.final_prompt(items, kind=kind, preface=prompts.PREFACE_REDUCE, example="S2")
+        user = prompts.final_prompt(items, kind=kind, example="S2", lang=self._lang,
+                                    preface=prompts.PREFACE_REDUCE_EN if self._lang == "en" else prompts.PREFACE_REDUCE)
         self.progress("final", 0, 1)
         res = self._call("reduce", user, self.cfg.reduce_max_output)
         self.progress("final", 1, 1)
@@ -275,7 +305,7 @@ class Summarizer:
 
     def _map_chunk(self, chunk: Chunk, depth: int = 0) -> list[Item]:
         items = [Item(f"B{b.id}", b.text, {b.id}) for b in chunk.blocks]
-        user = prompts.map_prompt(items, heading=chunk.heading, pages=chunk.pages, max_points=self.cfg.map_points)
+        user = prompts.map_prompt(items, heading=chunk.heading, pages=chunk.pages, max_points=self.cfg.map_points, lang=self._lang)
         try:
             res = self._call("map", user, self.cfg.map_max_output)
         except ContextOverflowError:
@@ -304,9 +334,9 @@ class Summarizer:
             raw_items = raw_items[:-1]                  # 上限で途中切れになった最後の1件は信用できないので捨てる
         for raw in raw_items:
             text, nums, _ = parse_refs(raw, "B")
-            if not text or text.rstrip("。.") == "要点なし":
+            if not text or text.rstrip("。.").strip().lower() in ("要点なし", "no points"):
                 continue
-            if _is_code_echo(text) or _DIRECTIVE_END.search(text):
+            if _is_code_echo(text) or _is_directive(text):
                 continue                                        # コマンド行の写し・作業指示の文は要点にしない（指示は原文から抜き出す）
             item = self._verified_item(text, {n for n in nums if n in ids}, chunk)       # このチャンク外の番号は捨てる
             if item is None:
@@ -352,10 +382,10 @@ class Summarizer:
         """「〜とは…を意味する」のような定義の文は、言い換えると意味が変わりやすい（実PDFで、「自らは受け入れていない」「と信じている」が
         抜けた）。原文の文をそのまま使う。見つからなければ、そのまま返す（言い換えのずれは別の検査で見る）。"""
         fc = self._fidelity
-        if fc is None or not ids or not _DEFINITION.search(text):
+        if fc is None or not ids or not _is_definition(text):
             return text
         fixed = fc.restore(text, ids)
-        if not fixed or fixed.rstrip("。") == text.rstrip("。") or not _DEFINITION.search(fixed):
+        if not fixed or fixed.rstrip("。.") == text.rstrip("。.") or not _is_definition(fixed):
             return text
         self._replaced += 1
         return fixed
@@ -366,7 +396,7 @@ class Summarizer:
         want = _bigrams(sent)
         best, score = None, 0.0
         for src in sources:
-            if not _DEFINITION.search(src):
+            if not _is_definition(src):
                 continue
             bg = _bigrams(src)
             sc = len(bg & want) / max(1, min(len(bg), len(want)))
@@ -374,7 +404,7 @@ class Summarizer:
                 best, score = src, sc
         if best is None or score < 0.5:
             return None
-        return best.rstrip("。.") + "。"
+        return best.rstrip("。.") + ("." if is_latin(best) else "。")
 
     def _drop(self, reason: str) -> None:
         """表示しない記述を数える。内訳（理由別）も数えて、どこが厳しすぎるか分かるようにする。"""
@@ -387,7 +417,7 @@ class Summarizer:
         補えない（前のブロックが無い・長すぎる）ときは、そのまま返す。
         """
         t = text.strip()
-        if not _HEAD_PARTICLE.match(t):
+        if is_latin(t) or not _HEAD_PARTICLE.match(t):
             return text
         probe = _flat_text(t)[:10]
         for i in sorted(ids):
@@ -416,7 +446,7 @@ class Summarizer:
     def _expand_fragment(self, text: str, ids: set[int] | list[int]) -> str:
         """「〜こと」「〜点」で終わる断片は、原文の1文（そのまま）に広げる。広げられなければそのまま。"""
         fc = self._fidelity
-        if fc is None or not ids or not _FRAGMENT.search(text.strip()):
+        if fc is None or not ids or is_latin(text) or not _FRAGMENT.search(text.strip()):
             return text
         fixed = fc.restore(text, ids)
         return fixed if fixed and len(fixed) > len(text) else text
@@ -455,12 +485,12 @@ class Summarizer:
         first_page = min((b.page for b in blocks), default=1)
         title = " ".join(b.text for b in blocks if b.page == first_page and b.is_heading)[:80]    # 資料のタイトル（概要の手がかり）
         tasks = self._task_lines()
-        res = self._call("overview", prompts.overview_prompt([it.text for it in items], title, tasks),
+        res = self._call("overview", prompts.overview_prompt([it.text for it in items], title, tasks, lang=self._lang),
                          self.cfg.overview_max_output)
         self.progress("final", 1, 1)
         overview = " ".join(
             ln.strip().lstrip("-*・# ").strip() for ln in self._usable_text(res).splitlines()
-            if ln.strip() and not re.match(r"^\s*#{1,6}\s*概要\s*$", ln)
+            if ln.strip() and not re.match(r"^\s*#{1,6}\s*(?:概要|overview)\s*$", ln, re.I)
         ).strip()
         parts: list[str] = []
         if overview:
@@ -514,7 +544,7 @@ class Summarizer:
         return items
 
     def _collapse(self, group: list[Item]) -> list[Item]:
-        user = prompts.collapse_prompt(group, max_points=max(3, len(group) // 2))
+        user = prompts.collapse_prompt(group, max_points=max(3, len(group) // 2), lang=self._lang)
         res = self._call("collapse", user, self.cfg.map_max_output * 2)
         by_n = {int(it.label[1:]): it for it in group}
         out: list[Item] = []
@@ -539,9 +569,10 @@ class Summarizer:
 
     def _call(self, label: str, user: str, max_tokens: int) -> ChatResult:
         self.cancel.raise_if_set()
-        est = estimate_tokens(prompts.SYSTEM) + estimate_tokens(user)
+        system = prompts.system_for(self._lang)
+        est = estimate_tokens(system) + estimate_tokens(user)
         t = self.clock()
-        res = self.engine.chat(prompts.SYSTEM, user, max_tokens=max_tokens, cancel=self.cancel)
+        res = self.engine.chat(system, user, max_tokens=max_tokens, cancel=self.cancel)
         wall = self.clock() - t
         if self.raw_hook:
             self.raw_hook(label, res.text)
@@ -607,7 +638,11 @@ class Summarizer:
                 kept.append(c)                                  # 「記載なし」「特になし」
             elif c.status == STATUS_UNRESOLVED:
                 self._drop("根拠を原文で見つけられない要点")                # 参照先を特定できず、本文とも照合できない
-            elif _DIRECTIVE_END.search(c.text):
+            elif sec.title in ("主要ポイント", "詳細") and _is_bare_label(c.text):
+                continue                                        # 「03アクセス制御」のような見出しだけの項目は要点ではない（原文の重要な文に出る）。確認不能ではないので数えない
+            elif self._leaks_ref(c.text):
+                self._drop("内部の参照記号が混入した要点")                # モデルが、ブロック番号（B20 など）を文の一部として書いた
+            elif _is_directive(c.text):
                 self._drop("作業指示の形の文")                          # 作業指示の形の文は要点にしない（指示は原文から抜き出す）
             elif check_numbers(c.text, self._doc_text):
                 self._drop("原文に無い数値を含む記述")                   # 資料のどこにも無い数値を含む
@@ -620,33 +655,59 @@ class Summarizer:
                     kept.append(c if gated == c.text else replace(c, text=gated))
             else:
                 kept.append(c)
+        if sec.title in ("主要ポイント", "詳細"):
+            kept = self._drop_contained(kept)
         return Section(sec.title, kept)
+
+    @staticmethod
+    def _drop_contained(claims: list[Claim]) -> list[Claim]:
+        """別の要点の言い換えに含まれてしまう短い要点（同じ内容の重複）を外す。短い方の語がほぼすべて長い方に含まれるときだけ。
+        方向・否定が違う文には、長い方に無い語が残るので、外れない。"""
+        from .attribution import _bigrams
+        grams = [_bigrams(c.text) for c in claims]
+        drop: set[int] = set()
+        for i, a in enumerate(grams):
+            if len(a) < 8 or i in drop or not is_latin(claims[i].text):       # 日本語は、短い要点が長い要点の一部になりやすいので対象外
+                continue
+            for j, b in enumerate(grams):
+                if i == j or j in drop or len(b) <= len(a):
+                    continue
+                if len(a & b) / len(a) >= 0.95 and _same_polarity(claims[i].text, claims[j].text):
+                    drop.add(i)
+                    break
+        return [c for k, c in enumerate(claims) if k not in drop]
 
     def _extend_short_overview(self, sections: list[Section]) -> None:
         """検証で概要の文が落ちて短くなりすぎたとき、確認済みの主要ポイント（結果・結論を優先）を足す。新しい文は作らない。"""
         ov = next((s for s in sections if s.title == "概要" and s.claims), None)
         pts = next((s for s in sections if s.title == "主要ポイント"), None)
-        if ov is None or pts is None or len(pts.claims) < 5 or len(ov.claims[0].text) >= OVERVIEW_MIN_CHARS:
+        lo, target, hi = _ov_limits(self._lang)
+        if ov is None or pts is None or len(pts.claims) < 5 or len(ov.claims[0].text) >= lo:
             return
         from .attribution import _bigrams
         text = ov.claims[0].text
         added = 0
         cands = [c for c in pts.claims if c.status in (STATUS_OK, STATUS_INFERRED, STATUS_RANGE) and not _NO_REF_OK.match(c.text)]
-        for c in sorted(cands, key=lambda c: not _FINDING.search(c.text)):
-            if len(text) >= 200:
+        for c in sorted(cands, key=lambda c: not _is_finding(c.text)):
+            if len(text) >= target:
                 break
-            piece = c.text.rstrip("。.") + "。"
+            piece = self._as_sentence(c.text)
             bg, have = _bigrams(piece), _bigrams(text)
-            if len(text) + len(piece) > OVERVIEW_MAX_CHARS or (bg and len(bg & have) / len(bg) >= 0.5):
+            if len(text) + len(piece) > hi or (bg and len(bg & have) / len(bg) >= 0.5):
                 continue
-            text += piece
+            text = _join_sents([text, piece], self._lang)
             added += 1
         if added:
             ov.claims[0] = Claim(text=text, status=STATUS_OVERALL)
             self.warnings.append("概要の文の一部を原文との照合で確認できなかったため、確認済みの主要ポイントを概要に補いました。")
 
+    @staticmethod
+    def _as_sentence(text: str) -> str:
+        return text.rstrip("。.") + ("." if is_latin(text) else "。")
+
     def _overview_from_points(self, sections: list[Section]) -> Section | None:
         """概要の文がすべて原文で確認できなかったときの代わり: 確認済みの主要ポイント（なければ詳細）の先頭を並べる。"""
+        hi = _ov_limits(self._lang)[2]
         for title in ("主要ポイント", "詳細"):
             sec = next((x for x in sections if x.title == title), None)
             if sec is None:
@@ -655,15 +716,15 @@ class Summarizer:
             for c in sec.claims:
                 if _NO_REF_OK.match(c.text) or c.status == STATUS_UNRESOLVED:
                     continue
-                piece = c.text.rstrip("。.") + "。"
-                if texts and len("".join(texts)) + len(piece) > OVERVIEW_MAX_CHARS:
+                piece = self._as_sentence(c.text)
+                if texts and len(_join_sents(texts, self._lang)) + len(piece) > hi:
                     break
                 texts.append(piece)
                 if len(texts) >= 3:
                     break
             if texts:
                 self.warnings.append("概要の文は原文との照合で確認できなかったため、確認できた主要ポイントから構成しました。")
-                return Section("概要", [Claim(text="".join(texts), status=STATUS_OVERALL)])
+                return Section("概要", [Claim(text=_join_sents(texts, self._lang), status=STATUS_OVERALL)])
         return None
 
     @staticmethod
@@ -678,16 +739,22 @@ class Summarizer:
         ratio, _missing = att.term_support(sentence, sources)
         return ratio is None or ratio >= MIN_OVERVIEW_TERMS
 
+    def _leaks_ref(self, text: str) -> bool:
+        """文の中に、原文に無い「B20」「S3」のような記号（モデルに渡したブロック番号）が混ざっていないか。"""
+        return any(m.group(0) not in self._doc_text for m in _LEAKED_REF.finditer(text))
+
     def _verify_overview(self, sec: Section, sources: list[str]) -> Section:
         """概要の各文が、モデルに渡した要点の一覧で説明できるかを確かめる。説明できない文（足された内容）は落とす。"""
         att = self._attributor
         kept: list[str] = []
         for claim in sec.claims:
             for sent in _sentences(claim.text):
-                pinned = self._pin_overview_definition(sent, sources) if _DEFINITION.search(sent) else None
+                pinned = self._pin_overview_definition(sent, sources) if _is_definition(sent) else None
                 if pinned is not None:
                     if pinned not in kept:
                         kept.append(pinned)                     # 定義は言い換えず、要点にある原文どおりの文にする
+                elif self._leaks_ref(sent):
+                    self._drop("内部の参照記号が混入した要点")
                 elif check_numbers(sent, self._doc_text):
                     self._drop("原文に無い数値を含む記述")                   # 資料のどこにも無い数値
                 elif self._fidelity is not None and self._fidelity.check(sent, texts=sources):
@@ -696,11 +763,12 @@ class Summarizer:
                     self._drop("要点の一覧に無い内容の概要の文")              # 要点の一覧に無い内容
                 else:
                     kept.append(sent)
-        while len(kept) > 1 and len("".join(kept)) > OVERVIEW_MAX_CHARS:
+        hi = _ov_limits(self._lang)[2]
+        while len(kept) > 1 and len(_join_sents(kept, self._lang)) > hi:
             kept.pop()                                          # 長すぎるときは後ろの文から外す
         if not kept:
             return Section(sec.title, [])
-        return Section(sec.title, [Claim(text="".join(kept), status=STATUS_OVERALL)])
+        return Section(sec.title, [Claim(text=_join_sents(kept, self._lang), status=STATUS_OVERALL)])
 
     def _task_lines(self) -> list[str]:
         """概要に渡す「資料が読者に求めている作業」。課題カードの指示文と、作業を求める文（原文のまま、先頭の数件）。"""
@@ -790,7 +858,10 @@ def _is_code_echo(text: str) -> bool:
     """コマンドの実行例・タグ・書式の写しだけで、何をするのかが書かれていない項目。"""
     if _TEMPLATE_ECHO.search(text):
         return True
-    if _PROMPT_IN_TEXT.search(text):
+    ms = list(_PROMPT_IN_TEXT.finditer(text))
+    if ms:
+        if not re.search(r"[぀-ヿ一-鿿]", text[ms[-1].end():]):
+            return True                                         # 「ゲストOSコンソール… [user@host]$ ip a」のように、プロンプトの後ろが日本語を含まないコマンドだけ
         ja = sum(1 for ch in text if "぀" <= ch <= "ヿ" or "一" <= ch <= "鿿")
         return ja < 0.25 * max(1, len(text.replace(" ", "")))
     return False
@@ -800,7 +871,51 @@ _DIRECTIVE_END = re.compile(r"(?:なさい|せよ|ください|ましょう)[。
 
 
 def _sentences(text: str) -> list[str]:
+    if is_latin(text):
+        return split_sentences_en(text)
     return [p for p in re.split(r"(?<=[。．！？!?])", text) if p.strip()]
+
+
+_DIRECTIVE_EN = re.compile(r"^\s*(?:please\b|you (?:should|must|need to|have to)\b|make sure\b|be sure to\b)", re.I)
+_DEFINITION_EN = re.compile(r"\b(?:is defined as|are defined as|refers? to|is called|are called|is known as|are known as|stands? for)\b", re.I)
+_FINDING_EN = re.compile(r"\b(?:results?|show(?:s|ed)?|find|found|demonstrate[sd]?|conclu\w+|propos\w+|contribut\w+|significant\w*|suggest\w*|indicate[sd]?)\b", re.I)
+
+
+_CONTRAST_EN = re.compile(r"\b(?:opposite|contrary|revers\w*|instead|rather|despite|although|though|but|however|whereas|unlike|except)\b", re.I)
+
+
+def _same_polarity(a: str, b: str) -> bool:
+    """2つの文で、否定・増減・限定・対比の語の有無が同じか（違えば、片方が反対のことを言っている恐れがあるので、重複とみなさない）。"""
+    from .fidelity import _lex, _norm
+    lx = _lex(a)
+    na, nb = _norm(a), _norm(b)
+    return all(bool(p.search(na)) == bool(p.search(nb)) for p in (lx.neg_any, lx.up, lx.down, lx.hedge, _CONTRAST_EN))
+
+
+_LEAKED_REF = re.compile(r"(?<![\w\-])[BS]\d{1,3}(?![\w.%])")
+_LABEL_PARTICLE = re.compile(r"[はがをにでへも]|から|より|ため|こと")
+_PREDICATE_END = re.compile(r"(?:である|です|ます|ません|する|した|して|できる|される|された|れる|ない|いる|ある|なる|べき|よう|だ|た|い|る|う)$")
+
+
+def _is_bare_label(text: str) -> bool:
+    """見出し・項目名だけの短い記述か（述語が無い名詞句）。「多要素認証（MFA）」「第10講クラウド提供とセキュリティ」。"""
+    t = text.strip().rstrip("。.")
+    if is_latin(t) or not t or len(t) > 24:
+        return False
+    return not _LABEL_PARTICLE.search(t) and not _PREDICATE_END.search(t)
+
+
+def _is_directive(text: str) -> bool:
+    """資料の内容ではなく、読者への指示の形の文か（日本語: 〜しなさい／英語: Please …, You should …）。"""
+    return bool(_DIRECTIVE_END.search(text) or _DIRECTIVE_EN.match(text))
+
+
+def _is_definition(text: str) -> bool:
+    return bool(_DEFINITION.search(text) or _DEFINITION_EN.search(text))
+
+
+def _is_finding(text: str) -> bool:
+    return bool(_FINDING.search(text) or _FINDING_EN.search(text))
 
 
 def _relabel(items: list[Item]) -> list[Item]:

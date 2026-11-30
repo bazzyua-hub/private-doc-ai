@@ -36,7 +36,7 @@ _LABEL_W = 92                  # 課題カードの見出し列の幅（px）。
 
 SECTION_ICONS = {
     "概要": "🌼", "主要ポイント": "💡", "詳細": "📖", "注意点・限界": "🔔", "やること・手順": "📝",
-    "処理上の注意": "🔔", "参照した原文": "📎",
+    "処理上の注意": "🔔", "参照した原文": "📎", "原文の重要な文（章・節ごと）": "📚",
 }
 
 
@@ -133,6 +133,23 @@ def result_to_html(result: SummaryResult, colors: Colors | None = None, *, show_
         else:
             out.append("<ul>" + "".join(_claim_li(result, c, colors) for c in sec.claims) + "</ul>")
 
+    if result.key_groups:
+        out.append(_h2(result.KEY_TITLE, colors, icons=icons))
+        out.append(f'<p style="color:{colors.muted}; font-size:small;">{esc(result.KEY_NOTE)}</p>')
+        for g in result.key_groups:
+            pages = result.key_group_pages(g)
+            chip = _chip(pages, colors.accent_dark, colors.soft) if pages and pages != g.heading else ""
+            out.append(f'<p style="font-family:\'{colors.pop_family}\'; font-size:11.5pt; color:{colors.text}; margin-top:12px; '
+                       f'margin-bottom:2px;">{wrap_esc(g.heading)} {chip}</p>')
+            items = "".join(
+                f"<li style=\"margin-bottom:4px;\">{wrap_esc(c.text)} "
+                f"{_chip(format_pages(result.pages_of(c.block_ids)), colors.muted, colors.soft)}</li>" for c in g.claims)
+            if g.labels:
+                lp = format_pages(result.pages_of([i for c in g.labels for i in c.block_ids]))
+                items += (f"<li style=\"margin-bottom:4px; color:{colors.muted};\">項目: "
+                          + " ／ ".join(esc(c.text) for c in g.labels) + f" {_chip(lp, colors.muted, colors.soft)}</li>")
+            out.append(f"<ul style=\"margin-top:2px;\">{items}</ul>")
+
     if result.tasks or result.instructions:
         out.append(_h2("やること・手順", colors, icons=icons, extra=
                        f' <span style="font-family:\'{colors.body_family}\'; color:{colors.muted}; font-size:small;">'
@@ -149,7 +166,7 @@ def result_to_html(result: SummaryResult, colors: Colors | None = None, *, show_
                 f"{_chip(format_pages(result.pages_of(c.block_ids)), colors.accent_dark, colors.soft)}</li>"
                 for c in result.instructions)
             out.append(f"<p style=\"margin-top:12px;\">{_chip(label, colors.accent_dark, colors.soft, '9.5pt')}</p><ul>{items}</ul>")
-    else:
+    elif result.lang != "en":                       # 英語の資料は、作業指示の抜き出しに対応していない（警告に書いてある）
         out.append(_h2("やること・手順", colors, icons=icons))
         out.append(f'<p style="color:{colors.muted};">{esc(result.NO_TASKS)}</p>')
 

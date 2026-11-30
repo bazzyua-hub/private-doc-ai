@@ -51,6 +51,17 @@ class Section:
 
 
 @dataclass
+class KeyGroup:
+    """原文の重要な文（書き換えなし）を、見出し（章・節）ごとにまとめたもの。"""
+    heading: str
+    claims: list[Claim] = field(default_factory=list)
+    labels: list[Claim] = field(default_factory=list)     # スライドの短い項目名（「氏名」「学籍番号」など）。文にならないので、並べて見せる
+
+    def block_ids(self) -> list[int]:
+        return sorted({i for c in self.claims + self.labels for i in c.block_ids})
+
+
+@dataclass
 class SummaryResult:
     mode: str
     doc_kind: str
@@ -65,7 +76,11 @@ class SummaryResult:
     instructions: list[Claim] = field(default_factory=list)    # 課題カード以外の、作業を求める文（原文のまま1文ずつ）
     unverified_dropped: int = 0                                # 原文で確認できなかったため、表示しなかった記述の数
     fidelity_replaced: int = 0                                 # 意味がずれる恐れがあり、原文の文に置き換えた記述の数
+    key_groups: list[KeyGroup] = field(default_factory=list)   # 原文の重要な文（章・節ごと。モデルを使わず、書き換えない）
+    lang: str = "ja"                                           # 資料の言語（"ja" / "en"）。要約・抜き出しは資料の言語のまま出す
 
+    KEY_TITLE = "原文の重要な文（章・節ごと）"
+    KEY_NOTE = "原文の文を、書き換えずにそのまま抜き出しています（要約・言い換えではありません）。載っていない文が重要でないとは限りません。"
     NO_TASKS = "該当なし（資料内に、読者への明示的な作業指示は見つかりませんでした）"
 
     # ------------------------------------------------------------ 表示
@@ -85,6 +100,7 @@ class SummaryResult:
             for c in sec.claims:
                 out.append(f"- {c.text}{self._suffix(c)}")
             out.append("")
+        out.extend(self._render_key_groups())
         out.extend(self._render_tasks())
         if show_sources:
             snippets = self.evidence_snippets(snippet_chars)
@@ -122,7 +138,28 @@ class SummaryResult:
                 out.append((i, b.page, pick_snippet(b.text, texts.get(i, []), max_chars)))
         return out
 
+    def key_group_pages(self, g: KeyGroup) -> str:
+        return format_pages(self.pages_of(g.block_ids()))
+
+    def _render_key_groups(self) -> list[str]:
+        if not self.key_groups:
+            return []
+        out = [f"## {self.KEY_TITLE}", f"（{self.KEY_NOTE}）", ""]
+        for g in self.key_groups:
+            pages = self.key_group_pages(g)
+            out.append(f"### {g.heading}" + (f"（{pages}）" if pages and g.heading != pages else ""))
+            for c in g.claims:
+                ps = format_pages(self.pages_of(c.block_ids))
+                out.append(f"- {c.text}" + (f"（{ps}）" if ps else ""))
+            if g.labels:
+                ps = format_pages(self.pages_of([i for c in g.labels for i in c.block_ids]))
+                out.append("- 項目: " + " ／ ".join(c.text for c in g.labels) + (f"（{ps}）" if ps else ""))
+            out.append("")
+        return out
+
     def _render_tasks(self) -> list[str]:
+        if self.lang == "en" and not self.tasks and not self.instructions:
+            return []                                    # 英語の資料は、作業指示の抜き出しに対応していない（警告に書いてある）
         out = ["## やること・手順" + ("（原文から抜き出し）" if self.tasks or self.instructions else "")]
         if not self.tasks and not self.instructions:
             out.extend([f"- {self.NO_TASKS}", ""])
@@ -212,6 +249,13 @@ class SummaryResult:
             "task_outline": self.task_outline.text if self.task_outline else "",
             "instructions": [{"text": c.text, "block_ids": c.block_ids, "pages": self.pages_of(c.block_ids)}
                              for c in self.instructions],
+            "lang": self.lang,
+            "key_sentences": [
+                {"heading": g.heading,
+                 "sentences": [{"text": c.text, "block_ids": c.block_ids, "pages": self.pages_of(c.block_ids)} for c in g.claims],
+                 "labels": [{"text": c.text, "block_ids": c.block_ids, "pages": self.pages_of(c.block_ids)} for c in g.labels]}
+                for g in self.key_groups
+            ],
             "unverified_dropped": self.unverified_dropped,
             "fidelity_replaced": self.fidelity_replaced,
             "warnings": self.warnings,

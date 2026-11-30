@@ -82,7 +82,7 @@ def estimate_seconds(prepared: Prepared, cfg: Config, mode: str, *,
     else:
         n_chunks = max(1, len(chunk_blocks(blocks, cfg.chunk_tokens)))
         eval_tok = 0.88 * total + 200 * n_chunks + 900
-        gen_tok = 160 * n_chunks + 330                                      # 部分ごとの要点 + 概要
+        gen_tok = 200 * n_chunks + 330                                      # 部分ごとの要点 + 概要
     sec = eval_tok / ptps + gen_tok / gtps
     if mode != "fast" and cfg.time_budget_s > 0:
         sec = min(sec, cfg.time_budget_s + 40)                         # 時間予算を超えそうなら、重要部分から処理して打ち切る

@@ -181,7 +181,7 @@ def test_map_items_not_found_in_the_source_are_dropped_before_selection():
     assert res.unverified_dropped >= 1 and any("表示していません" in w for w in res.warnings)
 
 
-def test_main_points_are_capped_at_eight_and_ten_for_long_documents():
+def test_main_points_are_capped_at_ten_and_twelve_for_long_documents():
     def sentence(i):
         words = ["売上", "在庫", "物流", "採用", "広報", "調達", "品質", "法務", "経理", "開発", "営業", "保守"]
         return f"{words[i % 12]}部門の{words[(i * 5 + 1) % 12]}課題として{words[(i * 7 + 2) % 12]}の件数が{i * 3 + 11}件に達した。"
@@ -191,13 +191,13 @@ def test_main_points_are_capped_at_eight_and_ten_for_long_documents():
 
         def responder(system, user, n):
             if is_map(user):
-                return "".join(f"- {t} [B{i}]\n" for i, t in quotes(user, 4, width=200))
+                return "".join(f"- {t} [B{i}]\n" for i, t in quotes(user, 5, width=200))
             return "## 概要\n売上部門の課題が述べられている。"
 
         return Summarizer(FakeEngine(responder), small_cfg(chunk_tokens=300)).run(blocks, mode="detail")
 
-    assert len(by_title(run(10))["主要ポイント"].claims) == 8
-    assert len(by_title(run(40))["主要ポイント"].claims) == 10
+    assert len(by_title(run(10))["主要ポイント"].claims) == 10
+    assert len(by_title(run(40))["主要ポイント"].claims) == 12
 
 
 # ------------------------------------------------------------ 根拠の原文は、抽出したテキストから取る

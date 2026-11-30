@@ -23,6 +23,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Iterable
 
+from app.core.lang import STOPWORDS_EN, is_latin, split_sentences_en
 from app.pdf.extractor import Block
 
 from .attribution import Attributor, _bigrams
@@ -64,8 +65,61 @@ _CONJ = re.compile(r"([一-鿿々]{2,}|[ァ-ヶー]{2,}|[A-Za-z][A-Za-z0-9\-]{1,
 _REPLACE_MAX = 150
 
 
+@dataclass(frozen=True)
+class _Lex:
+    """関係・限定・方向を表す語の一覧（言語ごと）。"""
+    causal: re.Pattern
+    causal_strong: re.Pattern
+    condition: re.Pattern
+    compare: re.Pattern
+    hedge: re.Pattern
+    neg_strong: re.Pattern
+    neg_any: re.Pattern
+    up: re.Pattern
+    down: re.Pattern
+    universal: re.Pattern
+    partial: re.Pattern
+    hypo: re.Pattern = re.compile(r"(?!x)x")        # 仮説・予想を表す語（日本語は対象外＝何にも一致しない）
+    finding: re.Pattern = re.compile(r"(?!x)x")     # 結果・発見を述べる語
+
+
+_JA_LEX = _Lex(_CAUSAL, _CAUSAL_STRONG, _CONDITION, _COMPARE, _HEDGE, _NEG_STRONG, _NEG_ANY, _UP, _DOWN, _UNIVERSAL, _PARTIAL)
+
+_EN_CAUSE = r"because of|due to|owing to|as a result|consequently|therefore|thus|hence|so that|causes?|caused|causing|leads? to|led to|results? in|resulted in"
+_EN_LEX = _Lex(
+    causal=re.compile(rf"\b(?:{_EN_CAUSE})\b"),
+    causal_strong=re.compile(r"\b(?:because of|due to|owing to|causes?|caused|causing|leads? to|led to|results? in|resulted in)\b"),
+    condition=re.compile(r"\b(?:if|unless|provided that|as long as|only when|only if|whenever|in case)\b"),
+    compare=re.compile(r"\b(?:than|compared (?:to|with)|in contrast|whereas|unlike)\b"),
+    hedge=re.compile(r"\b(?:may|might|could|possibly|probably|likely|perhaps|suggests?|suggested|appears?|appeared|seems?|seemed|"
+                     r"tends?|tended|often|sometimes|typically|generally|usually|approximately|roughly|potentially|reportedly)\b"),
+    neg_strong=re.compile(r"\b(?:not|no|never|cannot|without|neither|nor|none|unable|fails? to|failed to)\b|n't\b"),
+    neg_any=re.compile(r"\b(?:not|no|never|cannot|without|neither|nor|none|unable|fails?|failed|lack(?:s|ed|ing)?|non)\b|n't\b|\bnon-"),
+    up=re.compile(r"\b(?:increas\w*|ris(?:e|es|en|ing)|rose|grow\w*|grew|higher|greater|larger|more|improv\w*|enhanc\w*|expand\w*|boost\w*|surg\w*|exceed\w*)\b"),
+    down=re.compile(r"\b(?:decreas\w*|declin\w*|drop\w*|fall\w*|fell|lower|smaller|less|fewer|reduc\w*|diminish\w*|shrink\w*|shrank|worsen\w*|weaken\w*)\b"),
+    universal=re.compile(r"\b(?:all|always|every|everyone|everything|entirely|completely|invariably|without exception)\b"),
+    partial=re.compile(r"\b(?:most|many|some|several|often|sometimes|typically|generally|usually|few|majority|certain|mostly|mainly)\b"),
+    hypo=re.compile(r"\b(?:should|would|expect(?:s|ed)?|predict(?:s|ed)?|hypothes\w+|anticipat\w+|assum(?:e|es|ed|ing))\b"),
+    finding=re.compile(r"\b(?:results?|found|findings?|show(?:s|ed|n)?|demonstrat\w+|reveal\w*|confirm\w*|evidence|observed)\b"),
+)
+
+
+def _lex(text: str) -> _Lex:
+    return _EN_LEX if is_latin(text) else _JA_LEX
+
+
+# 英語の資料で、数値の対象としては扱わない一般語（ストップワードに加えて）
+_GENERIC_EN = frozenset("""
+percent number numbers amount total rate level levels value values data information result results case cases way ways
+type types kind part parts form forms time times year years group groups example examples approach method methods
+use used using work works make made need needs show shows shown include includes including based
+""".split())
+
+_REPLACE_MAX_EN = 280
+
+
 def _norm(text: str) -> str:
-    t = unicodedata.normalize("NFKC", text)
+    t = unicodedata.normalize("NFKC", text).lower()
     t = re.sub(r"(?<=\d),(?=\d)", "", t)
     return _RANGE.sub(lambda m: f"{m.group(1)}〜{m.group(2)}", t)
 
@@ -92,6 +146,8 @@ def _strip_lead_fragment(s: str) -> str:
 
 
 def split_sentences(text: str) -> list[str]:
+    if is_latin(text):
+        return split_sentences_en(text)
     return [s.strip() for s in _SPLIT.split(_flat(text)) if s and s.strip()]
 
 
@@ -169,7 +225,8 @@ class FidelityChecker:
             if second is not None and any(has(second, n) for n in left) and score(second, left)[1] >= 0.15:
                 picked.append(second)
         picked.sort(key=ordered.index)
-        out = "".join(self._window(p, set(nums)) for p in picked) if len(picked) > 1 else self._window(first, set(nums))
+        sep = " " if is_latin(first) else ""
+        out = sep.join(self._window(p, set(nums)) for p in picked) if len(picked) > 1 else self._window(first, set(nums))
         out = tidy_pdf_spaces(out)
         if self._att is not None and self._att.coverage_in(claim, [out]) < 0.3:
             return None
@@ -214,17 +271,20 @@ class FidelityChecker:
     def _window(self, sentence: str, nums: set[str]) -> str:
         """文が長いときは、数値（なければ文頭）を含む節のまとまりだけを取り出す。原文の部分文字列のまま。"""
         s = sentence.strip()
-        if len(s) <= _REPLACE_MAX:
+        latin = is_latin(s)
+        limit = _REPLACE_MAX_EN if latin else _REPLACE_MAX
+        stop = "." if latin else "。"
+        if len(s) <= limit:
             s = _strip_lead_fragment(s)
-            return s if s.endswith(("。", "．", ".", "！", "？")) else s + "。"
+            return s if s.endswith(("。", "．", ".", "！", "？", "!", "?")) else s + stop
         clauses = [c for c in _CLAUSE.split(s) if c]
         k = next((j for j, c in enumerate(clauses) if any(n in _norm(c) for n in nums)), 0)
         lo = hi = k
         while True:
             grew = False
-            if lo > 0 and len("".join(clauses[lo - 1:hi + 1])) <= _REPLACE_MAX:
+            if lo > 0 and len("".join(clauses[lo - 1:hi + 1])) <= limit:
                 lo -= 1; grew = True
-            if hi < len(clauses) - 1 and len("".join(clauses[lo:hi + 2])) <= _REPLACE_MAX:
+            if hi < len(clauses) - 1 and len("".join(clauses[lo:hi + 2])) <= limit:
                 hi += 1; grew = True
             if not grew:
                 break
@@ -233,8 +293,8 @@ class FidelityChecker:
         while hi > k and "".join(clauses[lo:hi + 1]).count("（") + "".join(clauses[lo:hi + 1]).count("(") > \
                 "".join(clauses[lo:hi + 1]).count("）") + "".join(clauses[lo:hi + 1]).count(")"):
             hi -= 1                                              # 括弧（引用）の途中で切らない
-        out = "".join(clauses[lo:hi + 1]).rstrip("、，,；;")
-        return out if out.endswith(("。", "．", ".")) else out + "。"
+        out = "".join(clauses[lo:hi + 1]).strip().rstrip("、，,；;")
+        return out if out.endswith(("。", "．", ".", "!", "?")) else out + stop
 
     # ------------------------------------------------------------ 1. 数値の対象
 
@@ -248,7 +308,7 @@ class FidelityChecker:
 
         「本心」「態度」のように、資料の中心概念でも対象にする（数値が指す対象のすり替えは、こうした語で起きる）。
         """
-        if word in _GENERIC:
+        if word in _GENERIC or word in STOPWORDS_EN or word in _GENERIC_EN:
             return False
         df = len(self._df.get(word, ()))
         return 1 <= df <= self._df_cap
@@ -304,8 +364,9 @@ class FidelityChecker:
             return True
         if len(word) >= 3 and word[-1] in "率化性的者度数量法型" and word[:-1] in text:
             return True                                          # 「理解率」と「理解した割合」のような派生語の言い換え
-        bg = _bigrams(word)
-        return bool(bg) and len(bg & _bigrams(text)) / len(bg) >= 0.6
+        latin = is_latin(text) or bool(re.fullmatch(r"[a-z0-9\-]+", word))
+        bg = _bigrams(word, latin=latin)
+        return bool(bg) and len(bg & _bigrams(text, latin=latin)) / len(bg) >= 0.6
 
     # ------------------------------------------------------------ 2〜5. 関係・限定・方向・全称
 
@@ -324,29 +385,33 @@ class FidelityChecker:
         return out
 
     def _relations(self, claim: str, evidence: list[str], primary: list[str], *, strict: bool = True) -> list[Issue]:
-        ev = "".join(_norm(s) for s in evidence)            # 足された語は、近傍の全文に無いときだけ指摘する（緩い）
-        pv = "".join(_norm(s) for s in primary)             # 消えた語は、元の文に有るときだけ指摘する（厳しい）
+        ev = " ".join(_norm(s) for s in evidence)           # 足された語は、近傍の全文に無いときだけ指摘する（緩い）
+        pv = " ".join(_norm(s) for s in primary)            # 消えた語は、元の文に有るときだけ指摘する（厳しい）
         c = _norm(claim)
+        lx = _lex(claim)
         issues: list[Issue] = []
-        kinds = (("原文に無い因果関係", _CAUSAL), ("原文に無い条件", _CONDITION), ("原文に無い比較", _COMPARE)) if strict \
-            else (("原文に無い因果関係", _CAUSAL_STRONG),)
+        kinds = (("原文に無い因果関係", lx.causal), ("原文に無い条件", lx.condition), ("原文に無い比較", lx.compare)) if strict \
+            else (("原文に無い因果関係", lx.causal_strong),)
         for name, pat in kinds:
             if pat.search(c) and not pat.search(ev):
                 if pat is _CAUSAL and self._noun_purpose_supported(c, ev):
                     continue
                 issues.append(Issue(name, pat.search(c).group(0)))
-        if _HEDGE.search(pv) and not _HEDGE.search(c) and not _NEG_ANY.search(c):
-            issues.append(Issue("断定に変わっている", _HEDGE.search(pv).group(0)))
-        if _NEG_STRONG.search(pv) and not _NEG_ANY.search(c):
-            issues.append(Issue("否定が落ちている", _NEG_STRONG.search(pv).group(0)))
-        elif _NEG_STRONG.search(c) and not _NEG_ANY.search(ev):
-            issues.append(Issue("否定が足されている", _NEG_STRONG.search(c).group(0)))
-        if _UP.search(c) and not _DOWN.search(c) and _DOWN.search(pv) and not _UP.search(pv):
+        if lx.hedge.search(pv) and not lx.hedge.search(c) and not lx.neg_any.search(c):
+            issues.append(Issue("断定に変わっている", lx.hedge.search(pv).group(0)))
+        if (lx.finding.search(c) and not lx.hypo.search(c)
+                and any(lx.hypo.search(_norm(x)) and not lx.finding.search(_norm(x)) for x in primary)):
+            issues.append(Issue("仮説・予想が、結果として述べられている", "should/expected 等"))     # 「should induce …」を「結果は…を示す」に変えない
+        if lx.neg_strong.search(pv) and not lx.neg_any.search(c):
+            issues.append(Issue("否定が落ちている", lx.neg_strong.search(pv).group(0)))
+        elif lx.neg_strong.search(c) and not lx.neg_any.search(ev):
+            issues.append(Issue("否定が足されている", lx.neg_strong.search(c).group(0)))
+        if lx.up.search(c) and not lx.down.search(c) and lx.down.search(pv) and not lx.up.search(pv):
             issues.append(Issue("方向が逆", "増↔減"))
-        elif _DOWN.search(c) and not _UP.search(c) and _UP.search(pv) and not _DOWN.search(pv):
+        elif lx.down.search(c) and not lx.up.search(c) and lx.up.search(pv) and not lx.down.search(pv):
             issues.append(Issue("方向が逆", "減↔増"))
-        if _UNIVERSAL.search(c) and not _UNIVERSAL.search(ev) and _PARTIAL.search(ev):
-            issues.append(Issue("「一部・多く」が「すべて」に変わっている", _UNIVERSAL.search(c).group(0)))
+        if lx.universal.search(c) and not lx.universal.search(ev) and lx.partial.search(ev):
+            issues.append(Issue("「一部・多く」が「すべて」に変わっている", lx.universal.search(c).group(0)))
         return issues
 
     def _noun_purpose_supported(self, claim: str, ev: str) -> bool:

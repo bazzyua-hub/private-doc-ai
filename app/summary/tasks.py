@@ -345,15 +345,62 @@ def _directive_cue(blocks: list[Block], g: _Draft) -> bool:
     return False
 
 
+_HARD_LINE_END = re.compile(r"(?:[。．！!？?：:]|なさい|せよ|ください|ましょう|すること|けること|うこと|くこと)$")
+
+
 def _sentences(text: str) -> list[str]:
-    """ブロックを1文ずつに分ける（句点と箇条書きの記号で区切る）。"""
-    flat = re.sub(rf"[{_GLYPH}]", "\n", text)
-    parts = re.split(r"(?<=[。．！!])|\n", flat)
-    return [_flat(p) for p in parts if p and _flat(p)]
+    """ブロックを1文ずつに分ける（句点と箇条書きの記号で区切る）。
+
+    PDFの改行は、文の途中（「…行わないこ」「と、および…」）でも入る。改行だけでは文を分けず、前の行が文の終わりの
+    形（。や「〜すること」）のときだけ、そこで分ける。
+    """
+    marked = re.sub(rf"(^|\s)[{_GLYPH}]", "\x00", text)       # 箇条書きの記号は、行頭か空白の後だけ（「投稿・アップロード」の「・」は区切りにしない）
+    lines = [ln.strip() for ln in marked.split("\n") if ln.strip()]
+    joined: list[str] = []
+    cur = ""
+    for ln in lines:
+        if cur and (ln.startswith("\x00") or _HARD_LINE_END.search(cur.replace("\x00", "").rstrip())):
+            joined.append(cur)
+            cur = ""
+        cur = cur + ln if cur else ln
+    if cur:
+        joined.append(cur)
+    out: list[str] = []
+    for piece in joined:
+        for part in re.split(r"(?<=[。．！!])|\x00", piece):
+            if part and _flat(part):
+                out.append(_flat(part))
+    return out
 
 
 _MAX_INSTR = 10
 _MAX_INSTR_CHARS = 200
+
+_NUMBER_LEAD = re.compile(r"^\s*(?:[0-9０-９]{1,2}[.．)）]|[①-⑳]|[•・●■⚫])\s*")
+_NON_TERMINAL_END = re.compile(r"[、，,にをはがのでともやへてしくりず]$")   # 文の途中で切れた行の終わり（折り返し）
+
+
+def _join_wrapped_head(sent: str, prev: Block | None, cur: Block) -> str:
+    """スライドや折り返しの強い組版では、1つの文が行ごとに別のブロックになる（「…学習のためだけに」「利用すること」）。
+
+    直前のブロックが同じページで、文の途中（「、」や助詞）で終わっていれば、その後ろに続けて1文に戻す。
+    """
+    if prev is None or prev.page != cur.page or prev.is_heading:
+        return sent
+    tail = re.sub(r"\s+", "", prev.text)
+    if not tail or not _NON_TERMINAL_END.search(tail) or len(tail) > 120:
+        return sent
+    head = _NUMBER_LEAD.sub("", prev.text.strip().splitlines()[-1])
+    joined = _flat(head + sent)
+    # 前のブロックの末尾が、さらに前から続いている場合（3行以上の折り返し）はここでは追わない
+    return joined
+
+
+def _label_only(sent: str) -> bool:
+    """目的語の無い短い指示（「利用すること」「事前に確認すること」）。リストの見出しで、内容を伝えない。"""
+    flat = re.sub(r"\s+", "", sent)
+    return (len(flat) <= 12 and "を" not in flat and not re.search(r"[0-9A-Za-z]", flat)
+            and bool(re.search(r"こと[。．.]?$", flat)))                  # 「次の問いに答えなさい。」のような、言い切りの指示は残す
 
 
 def extract_instructions(blocks: list[Block], *, exclude_ids: set[int] | frozenset[int] = frozenset()) -> list[Claim]:
@@ -365,15 +412,22 @@ def extract_instructions(blocks: list[Block], *, exclude_ids: set[int] | frozens
     out: list[Claim] = []
     seen: set[str] = set()
     goal_section = False
+    prev: Block | None = None
     for b in blocks:
+        before, prev = prev, b
         if b.is_heading:
             goal_section = bool(_GOAL_HEAD.search(b.text))
             continue
         if goal_section or b.id in exclude_ids or is_code_block(b.text):
             continue
-        for sent in _sentences(b.text):
+        prev_block = before
+        for k, sent in enumerate(_sentences(b.text)):
             if not is_directive_sentence(sent):
                 continue
+            if k == 0:
+                sent = _join_wrapped_head(sent, prev_block, b)                  # 行の折り返しで別ブロックになった文の前半を戻す
+            if _label_only(sent):
+                continue                                               # 「利用すること」「事前に確認すること」だけでは、何をするのか伝わらない
             key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", sent))
             if key in seen:
                 continue

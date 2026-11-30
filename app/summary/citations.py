@@ -39,6 +39,9 @@ _REF_GROUP = re.compile(rf"[\[［【(（]\s*({_TOKEN}(?:\s*[,、，・]\s*{_NEXT
 _REF_ITEM = re.compile(r"([BbSs])?\s*(\d+)(?:\s*[-–~]\s*([BbSs])?\s*(\d+))?")
 
 
+_PAGE_TAG = re.compile(r"^\s*[(（]\s*pp?\.\s*\d+(?:\s*[-–〜~]\s*\d+)?\s*[)）]\s*")
+
+
 def parse_refs(text: str, prefix: str) -> tuple[str, list[int], int]:
     """文中の参照を取り除き、(参照を除いた文, prefixに一致する番号のリスト, 別種の参照の数) を返す。"""
     found: list[int] = []
@@ -59,6 +62,7 @@ def parse_refs(text: str, prefix: str) -> tuple[str, list[int], int]:
         return ""
 
     cleaned = _REF_GROUP.sub(handle, text)
+    cleaned = _PAGE_TAG.sub("", cleaned)                    # モデルが、渡されたページ表記「(p.3)」を文の頭に写したもの
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
     cleaned = re.sub(r"\s+([。、．，.,])", r"\1", cleaned)
     return cleaned, found, wrong
@@ -79,10 +83,21 @@ _CANON = {
     "注意点と限界": "注意点・限界",
     "注意点": "注意点・限界",
     "限界": "注意点・限界",
+    # 英語の資料では、モデルが英語の見出しを書く（内部では日本語の名前にそろえる）
+    "overview": "概要",
+    "summary": "概要",
+    "key points": "主要ポイント",
+    "main points": "主要ポイント",
+    "details": "詳細",
+    "cautions and limitations": "注意点・限界",
+    "limitations and cautions": "注意点・限界",
+    "limitations": "注意点・限界",
+    "cautions": "注意点・限界",
 }
-_NAMES = "|".join(sorted(_CANON, key=len, reverse=True))
+_NAMES = "|".join(re.escape(k) for k in sorted(_CANON, key=len, reverse=True))
 _HEAD = re.compile(
-    rf"^\s*(?:#{{1,6}}\s*|\*\*\s*|■\s*|【\s*|\d+[.)]\s*)?({_NAMES})\s*(?:\*\*|】)?\s*(?:[:：]\s*(.*?))?\s*(?:\*\*)?\s*$"
+    rf"^\s*(?:#{{1,6}}\s*|\*\*\s*|■\s*|【\s*|\d+[.)]\s*)?({_NAMES})\s*(?:\*\*|】)?\s*(?:[:：]\s*(.*?))?\s*(?:\*\*)?\s*$",
+    re.I,
 )
 _BULLET_LINE = re.compile(r"^(\s*)(?:[-*]\s+|[•・●○▪]\s*|\d+[.)．）]\s*)(.+)$")
 
@@ -92,7 +107,7 @@ def split_sections(text: str) -> list[tuple[str, list[str]]]:
     for line in text.splitlines():
         m = _HEAD.match(line)
         if m and len(line.strip()) <= 40 + len(m.group(2) or ""):
-            sections.append((_CANON[m.group(1)], []))
+            sections.append((_CANON[m.group(1).lower() if m.group(1).lower() in _CANON else m.group(1)], []))
             if m.group(2):
                 sections[-1][1].append(m.group(2))
             continue
@@ -152,7 +167,8 @@ def _is_wide(ch: str) -> bool:
 # ---------------------------------------------------------------- 数値の確認
 
 _NUM = re.compile(r"(?<![0-9A-Za-z_.])\d[\d,]*(?:\.\d+)?%?")   # 日本語の直後の数字も拾う（\w は使わない）
-_NO_REF_OK = re.compile(r"^(?:.{0,24}[：:]\s*)?(特になし|記載なし|該当なし|要点なし|なし|特に(?:ありません|なし))[。.]?$")
+_NO_REF_OK = re.compile(r"^(?:.{0,24}[：:]\s*)?(特になし|記載なし|該当なし|要点なし|なし|特に(?:ありません|なし)|"
+                        r"not stated|not mentioned|not specified|not applicable|n/a|none|no points)\s*[。.]?$", re.I)
 
 
 # 小型モデルが、複数の要点を1行に空白区切りで詰め込むことがある。日本語どうしに挟まれた空白で分ける。
@@ -177,13 +193,21 @@ _INSTRUCTION_ECHO = re.compile(r"(?:と|を|に)書く[。.]?$")     # 「…は
 # 「〜を説明する」「〜が記載されている」だけで、中身が無い項目（資料を説明しているだけで、内容を伝えない）
 _VACUOUS = re.compile(
     r"(?:を|が|は|に関して|について)?(?:示す|示している|説明する|説明している|解説する|記載する|記載している|記載されている|"
-    r"記載されています|記載しています|記述している|記述しています|述べている|紹介する|紹介している)[。.]?$"
+    r"記載されています|記載しています|記述している|記述しています|述べている|紹介する|紹介している|"
+    r"示されている|示されています|挙げられている|紹介されている|述べられている|取り上げられている|触れられている)[。.]?$"
 )
+
+
+_VACUOUS_EN = re.compile(
+    r"^(?:the (?:document|text|slide|paper|section|page|author|authors|article)|this (?:document|section|slide|paper|part)|it)\s+"
+    r"(?:describes|explains|discusses|introduces|presents|shows|covers|outlines|mentions|talks about|deals with)\b[^.]{0,40}\.?$", re.I)
 
 
 def is_vacuous(text: str) -> bool:
     t = text.strip()
-    return len(t) <= 40 and not re.search(r"\d", t) and bool(_VACUOUS.search(t))
+    if len(t) <= 40 and not re.search(r"\d", t) and _VACUOUS.search(t):
+        return True
+    return len(t) <= 90 and not re.search(r"\d", t) and bool(_VACUOUS_EN.match(t))
 
 
 def normalize_for_numbers(s: str) -> str:

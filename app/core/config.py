@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .errors import AssetNotFoundError
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 LOOPBACK = "127.0.0.1"
 
 
@@ -94,19 +94,23 @@ class Config:
     # --- 詳細モード ---
     single_pass_tokens: int = 3500       # これ以下なら分割せず1回で要約
     chunk_tokens: int = 1500
-    map_max_output: int = 280
-    map_points: int = 4                  # 1つの部分から取り出す要点の最大数
+    map_max_output: int = 340
+    map_points: int = 5                  # 1つの部分から取り出す要点の最大数
     reduce_input_tokens: int = 3500
     reduce_max_output: int = 1000
     # 一般資料の詳細モードは、統合をモデルに書き直させず、部分要約の文をそのまま採用する（概要だけ短く生成）。
     # 小型モデルは統合で文を書き換えて原文に無い内容を混ぜ、参照番号も外すことが実測で分かったため。
     task_cards: bool = True              # 課題・手順を原文から抜き出す（モデルを使わない）
     extractive_reduce: bool = True
-    extractive_max_items: int = 8        # 主要ポイントの上限の目安（30ページ以上は +2）
+    extractive_max_items: int = 10       # 主要ポイントの上限の目安（30ページ以上は +2）
     overview_max_output: int = 300       # 概要（200〜350字）の分
-    time_budget_s: float | None = 300.0  # 詳細モードの要約時間の目安（秒）。超えそうなら重要部分から処理。0で無制限
+    time_budget_s: float | None = 450.0  # 詳細モードの要約時間の目安（秒。以前は300。1部分あたりの要点を増やして長くなった分、1.5倍に）。超えそうなら重要部分から処理。0で無制限
 
     drop_references: bool = True         # 論文の参考文献以降を要約対象から外す
+
+    # --- 原文の重要な文の抜き出し（モデルを使わない。文は書き換えず、そのまま載せる） ---
+    key_sentences: bool = True
+    key_scale: float = 1.0               # 載せる文字数の倍率（1.0 で標準。文が少ない資料はほぼ全部、多い資料は一部）
 
     def validate(self) -> "Config":
         if self.host != LOOPBACK:
